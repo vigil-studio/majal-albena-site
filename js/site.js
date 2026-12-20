@@ -73,8 +73,21 @@
      by the compositor as the page scrolls. Nothing is fetched in bulk, decoded in script or drawn on a canvas there.
      (?film / ?lite force one or the other, for testing.) */
   /* The page scrolls like any page: no scene is tied to the scroll. The films above stay in the code for ?film only. */
-  const plain = !/[?&]film\b/.test(location.search);
-  const lite = /[?&]film\b/.test(location.search) ? false : (/[?&]lite\b/.test(location.search) || coarse || weak);
+  const plain = /[?&]plain\b/.test(location.search);                    // ?plain: no scene follows the scroll (the calm version)
+  const forceFilm = /[?&]film\b/.test(location.search);
+  let tooSlow = false; try { tooSlow = Date.now() - (+localStorage.getItem("majal-lite") || 0) < 7 * 864e5; /* remembered for a week, then the film gets another chance */ } catch (e) { /* private mode */ }
+  let lite = forceFilm ? false : (/[?&]lite\b/.test(location.search) || weak || tooSlow);
+  /* The smoothness guard: while a film is being scrubbed, the gaps between frames are watched. A device that keeps
+     missing frames is moved to the light version at once, and remembers it, so no visitor is left with a stutter. */
+  const guard = { n: 0, slow: 0, t0: 0 };
+  function watch(dt) {
+    if (lite || forceFilm || !pageLoaded || performance.now() < guard.t0) return;
+    guard.n++; if (dt > 50) guard.slow++;
+    if (guard.n >= 90) {
+      if (guard.slow >= 10) { lite = true; try { localStorage.setItem("majal-lite", String(Date.now())); } catch (e) { /* fine */ } each("relite"); }
+      guard.n = guard.slow = 0;
+    }
+  }
   const ss = (x, a, b) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
   const scenes = {};
   let pageLoaded = d.readyState === "complete";
@@ -214,8 +227,11 @@
       }
       o.size && o.size(st);
     }
-    function frame() {
+    let lastT = 0, chained = false;
+    function frame(now) {
       raf = 0; if (!on && !passive) return;
+      if (on && !lt && film && chained && lastT) watch(now - lastT);     // only frames that follow one another while the film moves
+      lastT = now;
       want = progress();
       p = Math.abs(want - p) < .0006 ? want : p + (want - p) * .16;        // a short glide, so wheel steps read as camera movement
       if (on && lt) { if (set) { liteFrame(); o.on && o.on(p, st); } }
@@ -230,7 +246,7 @@
         plan();
         o.on && o.on(p, st);
       } else o.still && o.still(p);
-      if (p !== want) kick();
+      chained = p !== want; if (chained) kick();
     }
     const kick = () => { if ((on || passive) && vis && !raf) raf = requestAnimationFrame(frame); };
     function enable() {
@@ -255,7 +271,7 @@
     } else near = true;
     mqReduce.addEventListener("change", enable);
     enable();
-    return { kick, enable, measure: () => { if ((on && near) || passive) { measure(); kick(); } }, pump: () => { if (on && near) pump(); } };
+    return { kick, enable, relite: () => { if (on && !lt) { gen++; flush(); key = ""; shown = -1; root.classList.remove("is-film"); enable(); } }, measure: () => { if ((on && near) || passive) { measure(); kick(); } }, pump: () => { if (on && near) pump(); } };
   }
   // one light scroll listener for every scene: it only asks for a frame
   const each = f => { for (const k in scenes) scenes[k] && scenes[k][f](); };
@@ -265,7 +281,7 @@
   const remeasure = () => { clearTimeout(rm); rm = setTimeout(() => each("measure"), 160); };
   if ("ResizeObserver" in window) new ResizeObserver(remeasure).observe(d.body);      // the page changed height (fonts, images, a disclosure)
   if (d.fonts && d.fonts.ready) d.fonts.ready.then(remeasure);
-  const loaded = () => { pageLoaded = true; remeasure(); setTimeout(() => each("pump"), 900); };
+  const loaded = () => { pageLoaded = true; guard.t0 = performance.now() + 2500; remeasure(); setTimeout(() => each("pump"), 900); };
   if (pageLoaded) loaded(); else addEventListener("load", loaded);
 
   /* a mouse wheel moves the page in hard steps; here each step becomes a short glide to the same place.
@@ -407,7 +423,7 @@
      and only where the page's own cursor would be "none" (links, buttons, the scene); text, fields and the player keep
      the system cursor. The element follows the exact pointer position (no lag) and never takes clicks. */
   (function initCursor() {
-    if (plain || !mqFine.matches || matchMedia("(forced-colors: active)").matches) return;
+    if (!/[?&]pointer\b/.test(location.search) || !mqFine.matches || matchMedia("(forced-colors: active)").matches) return;   // the system pointer stays (clearer); ?pointer brings the symbol back
     const brandImg = d.querySelector(".brand img"); if (!brandImg) return;
     const el = d.createElement("div"); el.className = "cur"; el.setAttribute("aria-hidden", "true");
     const im = new Image(); im.alt = ""; im.width = 20; im.height = 24;
