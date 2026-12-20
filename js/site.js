@@ -17,7 +17,8 @@
   /* ---------------------------------------------------------- header */
   const head = d.querySelector("[data-head]");
   const bld = d.querySelector('[data-scn="hero"]');
-  function headState() { head && head.classList.toggle("is-solid", scrollY > (bld ? 40 : 30)); }
+  let solid = null;
+  function headState() { const v = scrollY > (bld ? 40 : 30); if (head && v !== solid) { solid = v; head.classList.toggle("is-solid", v); } }
   addEventListener("scroll", headState, { passive: true });
   headState();
 
@@ -65,92 +66,233 @@
      missing frames: a finished still and normal page height. */
   const conn = navigator.connection || {};
   const lowEnd = conn.saveData || (navigator.deviceMemory && navigator.deviceMemory < 2);
+  const coarse = !mqFine.matches;                                          // phones and tablets
+  const weak = (navigator.deviceMemory && navigator.deviceMemory <= 4) || (navigator.hardwareConcurrency || 8) <= 2;
+  const BMP = typeof createImageBitmap === "function";
+  /* Phones, tablets and weak machines get no frame sequence at all: a handful of stills from the same films, cross-faded
+     by the compositor as the page scrolls. Nothing is fetched in bulk, decoded in script or drawn on a canvas there.
+     (?film / ?lite force one or the other, for testing.) */
+  /* The page scrolls like any page: no scene is tied to the scroll. The films above stay in the code for ?film only. */
+  const plain = !/[?&]film\b/.test(location.search);
+  const lite = /[?&]film\b/.test(location.search) ? false : (/[?&]lite\b/.test(location.search) || coarse || weak);
   const ss = (x, a, b) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
   const scenes = {};
+  let pageLoaded = d.readyState === "complete";
+  /* One scene. What costs time is fetched and decoded away from the scroll:
+       network  the frames arrive as compressed blobs, a few at a time (coarse to fine; the bulk waits for the page)
+       decode   only the frames around the one on screen are decoded, off the main thread;
+                a small cache keeps them and gives the far ones back
+       draw     inside requestAnimationFrame, and only when the frame to show has changed
+     A frame that is not ready never blocks: the nearest decoded frame stays up and the ones in between are skipped.
+     Geometry is measured on resize, not per frame; a scene that is off screen does nothing and frees its cache. */
   function scrub(root, o) {
     const canvas = root.querySelector("canvas"), stick = root.querySelector(".scn-stick"), view = root.querySelector(".scn-view");
-    const SETS = { d: { n: +root.dataset.fd, w: 1600, h: 900, ax: .3, ay: .5 }, m: { n: +root.dataset.fm, w: 810, h: 1440, ax: .5, ay: .62 } };
+    const fd = +root.dataset.fd, fs = +root.dataset.fs || 0, fm = +root.dataset.fm;
+    const SETS = { d: { n: fd, w: 1600, h: 900, ax: .3, ay: .5 }, s: { n: fs, w: 1120, h: 630, ax: .3, ay: .5 }, m: { n: fm, w: 810, h: 1440, ax: .5, ay: .62 } };
+    const CAP = 8, AHEAD = coarse ? 3 : 4, NET = coarse ? 3 : 4;
     let ctx = null; try { ctx = canvas.getContext("2d", { alpha: false }); } catch (e) { /* static */ }
-    let on = false, broken = false, near = !!o.eager, raf = 0, p = 0, want = 0, shown = -1, key = "", set = null, imgs = [], ok = [], gen = 0, cw = 0, ch = 0;
-    const st = { key: "", set: null, vw: 0, vh: 0, vx: 0, vy: 0 };
-    const pick = () => (innerWidth / innerHeight < 0.9 ? "m" : "d");
+    let on = false, passive = false, broken = false, near = !!o.eager, vis = true, raf = 0, p = 0, want = 0, shown = -1, tgt = 0, dir = 1, key = "", set = null, gen = 0, fast = false;
+    let cw = 0, ch = 0, dw = 0, dh = 0, dx = 0, dy = 0, top = 0, span = 0, film = false, evT = 0;
+    let blobs = [], fst = [], order = [], pri = 0, next = 0, live = 0, bad = 0, fetchOne = null;
+    const cache = new Map(), busy = new Set();
+    let lt = false, lyrs = null, imgs = [], act = -2;
+    const st = { key: "", set: null, vw: 0, vh: 0, vx: 0, vy: 0, sw: 0, sh: 0 };
+    const pick = () => innerWidth / innerHeight < 0.9 ? "m" : (fs > 1 && (weak || lite || innerWidth * Math.min(devicePixelRatio || 1, 2) <= 1200) ? "s" : "d");
     const url = (k, i) => new URL(`../assets/${root.dataset.dir}/${k}/f_${String(i).padStart(3, "0")}.webp`, HERE).href;
-    function progress() {
-      const r = root.getBoundingClientRect(), span = r.height - innerHeight;
-      return span > 4 ? clamp(-r.top / span, 0, 1) : 0;
-    }
+    const progress = () => span > 4 ? clamp((scrollY - top) / span, 0, 1) : 0;
+    const free = x => { if (x.close) x.close(); else if (x._u) URL.revokeObjectURL(x._u); };
+    const flush = () => { cache.forEach(free); cache.clear(); };
     function load(k) {
-      key = st.key = k; set = st.set = SETS[k]; root.dataset.set = k;
-      const n = set.n, g = ++gen; imgs = new Array(n); ok = new Array(n).fill(false); shown = -1;
+      flush(); key = st.key = k; set = st.set = SETS[k]; root.dataset.set = k;
+      const n = set.n, g = ++gen; blobs = new Array(n); fst = new Array(n).fill(0); shown = -1; film = false; next = live = bad = 0;
       root.classList.remove("is-film");
-      // coarse to fine: where the visitor is now, then every 16th, 8th, 4th, 2nd frame, then the rest
-      const order = [], seen = new Set(), here = Math.round((o.map ? o.map(progress()) : progress()) * (n - 1));
-      const add = i => { if (i >= 0 && i < n && !seen.has(i)) { seen.add(i); order.push(i); } };
-      add(here); add(0); add(n - 1);
-      for (const stp of [16, 8, 4, 2, 1]) for (let i = 0; i < n; i += stp) add(i);
-      let next = 0, live = 0, bad = 0;
+      // where the visitor is, both ends and every 8th frame first; then every 4th, 2nd, and the rest
+      order = []; const here = Math.round((o.map ? o.map(progress()) : progress()) * (n - 1));
+      const add = i => { if (i >= 0 && i < n && !fst[i]) { fst[i] = -1; order.push(i); } };
+      add(here); add(here + 1); add(0); add(n - 1);
+      for (let i = 0; i < n; i += 8) add(i);
+      pri = order.length;
+      for (const stp of [4, 2, 1]) for (let i = 0; i < n; i += stp) add(i);
+      fst.fill(0);
       const get = (i, again) => {
-        const im = new Image(); im.decoding = "async";
-        im.onload = () => { live--; if (g !== gen) return; imgs[i] = im; ok[i] = true; root.classList.add("is-film"); shown = -1; kick(); pump(); };
-        im.onerror = () => {
-          if (g !== gen) return void live--;
-          if (!again) return void setTimeout(() => get(i, true), 700);      // one retry: a busy server may drop a burst
-          live--; if (++bad > Math.max(8, n * .06)) return fail(); pump();
-        };
-        im.src = url(k, i) + (again ? "?r=1" : "");
+        fst[i] = 1; live++;
+        fetch(url(k, i) + (again ? "?r=1" : "")).then(r => { if (!r.ok) throw 0; return r.blob(); }).then(b => {
+          live--; if (g !== gen) return;
+          blobs[i] = b; fst[i] = 2; if (shown < 0 || Math.abs(i - tgt) <= AHEAD) kick(); pump();
+        }, () => {
+          live--; if (g !== gen) return;
+          if (!again) return void setTimeout(() => { if (g === gen) get(i, true); }, 700);   // one retry: a busy server may drop a burst
+          fst[i] = 3; if (++bad > Math.max(8, n * .06)) return fail(); pump();
+        });
       };
-      const pump = () => { while (g === gen && live < 5 && next < order.length) { live++; get(order[next++]); } };
+      fetchOne = i => { if (g === gen && !fst[i]) get(i); };
       pump();
     }
+    // the light version: K stills of the same film as stacked images; the scroll only switches classes on them
+    function unlite() { if (lyrs) { lyrs.remove(); lyrs = null; } imgs = []; act = -2; root.classList.remove("is-lyr"); }
+    function loadLite(k) {
+      flush(); gen++; unlite(); key = st.key = k; set = st.set = SETS[k]; root.dataset.set = k;
+      const n = set.n, K = Math.min(o.keys || 6, n);
+      lyrs = d.createElement("div"); lyrs.className = "scn-lyrs";
+      imgs = Array.from({ length: K }, (_, j) => {
+        const im = new Image(); im.alt = ""; im.decoding = "async"; im.className = "lyr"; im.width = set.w; im.height = set.h;
+        im.style.objectPosition = `${set.ax * 100}% ${set.ay * 100}%`;
+        im._f = Math.round(j * (n - 1) / (K - 1)); im._s = 0;
+        lyrs.appendChild(im); return im;
+      });
+      view.appendChild(lyrs);
+      const j = Math.round((o.map ? o.map(progress()) : progress()) * (K - 1));
+      get1(j); get1(j + 1); get1(j - 1); if (pageLoaded || !o.eager) pump();
+    }
+    function get1(j) {
+      const im = imgs[j]; if (!im || im._s) return;
+      const l = lyrs, ok = () => { if (l !== lyrs) return; im._s = 2; kick(); };
+      im._s = 1; im.onload = () => (im.decode ? im.decode().then(ok, ok) : ok()); im.onerror = () => { im._s = 3; };
+      im.src = url(key, im._f);
+    }
+    function liteFrame() {
+      const K = imgs.length; let a = clamp(Math.round((o.map ? o.map(p) : p) * (K - 1)), 0, K - 1);
+      get1(a); while (a >= 0 && imgs[a]._s !== 2) a--;                     // not here yet: the one before it stays up
+      if (a === act || a < 0) return;
+      act = a; for (let i = 0; i < K; i++) { imgs[i].classList.toggle("is-on", i <= a); imgs[i].classList.toggle("is-under", i < a - 1); }
+      root.classList.add("is-lyr");
+    }
+    // the first pass goes at once; the bulk waits until the page itself has loaded, so it never competes with it
+    function pump() {
+      if (lt) { for (let j = 0; j < imgs.length; j++) get1(j); return; }
+      while (live < NET && next < order.length && (next < pri || pageLoaded || !o.eager)) { const i = order[next++]; if (!fst[i]) fetchOne(i); }
+    }
     // too many frames missing: the film would stutter, so the section becomes its still instead
-    function fail() { gen++; on = false; broken = true; root.classList.remove("is-live", "is-film"); root.classList.add("is-static"); o.off && o.off(); }
-    function nearest(i) {
-      if (ok[i]) return i;
-      for (let k = 1; k < set.n; k++) { if (i - k >= 0 && ok[i - k]) return i - k; if (i + k < set.n && ok[i + k]) return i + k; }
-      return -1;
+    function fail() { gen++; on = false; broken = true; flush(); root.classList.remove("is-live", "is-film"); root.classList.add("is-static"); o.off && o.off(); }
+    const make = b => {
+      if (BMP) return createImageBitmap(b);                                // decoded off the main thread, at the frame's own size (measured:
+                                                                           // asking for a resize here moves the work back onto the main thread)
+      return new Promise((res, rej) => {                                    // no createImageBitmap: an <img> decoded ahead of the draw
+        const im = new Image(), u = URL.createObjectURL(b); im._u = u;
+        im.onload = () => (im.decode ? im.decode() : Promise.resolve()).then(() => res(im), () => res(im));
+        im.onerror = () => { URL.revokeObjectURL(u); rej(); };
+        im.src = u;
+      });
+    };
+    function decode(i) {
+      const g = gen, c = cw; busy.add(i);
+      make(blobs[i]).then(bm => {
+        busy.delete(i);
+        if (g !== gen || c !== cw || !on || !vis) return free(bm);
+        cache.set(i, bm);
+        while (cache.size > CAP) { let far = -1, fd2 = -1; for (const k of cache.keys()) { const q = Math.abs(k - tgt); if (q > fd2) { fd2 = q; far = k; } } free(cache.get(far)); cache.delete(far); }
+        if (shown < 0 || Math.abs(i - tgt) < Math.abs(shown - tgt)) kick(); else plan();
+      }, () => { busy.delete(i); if (g === gen) fst[i] = 3; });
     }
-    function size() {
-      const r = view.getBoundingClientRect(), s0 = stick.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
-      st.vw = r.width; st.vh = r.height; st.vx = r.left - s0.left; st.vy = r.top - s0.top; st.sw = s0.width; st.sh = s0.height;
-      const w = Math.round(Math.min(r.width * dpr, set.w * 1.25)), h = Math.round(w * r.height / r.width);
-      if (w !== cw || h !== ch) { canvas.width = cw = w; canvas.height = ch = h; shown = -1; }
+    // the frame wanted now, then a few ahead in the direction of travel and one behind; two decodes at a time
+    function want1(i) {
+      if (i < 0 || i >= set.n || cache.has(i) || busy.has(i)) return;
+      if (fst[i] === 2) decode(i); else if (!fst[i] && i === tgt && live <= NET) fetchOne(i);
     }
-    function draw(i) {
-      const im = imgs[i], s = Math.max(cw / set.w, ch / set.h), w = set.w * s, h = set.h * s;
-      ctx.drawImage(im, (cw - w) * set.ax, (ch - h) * set.ay, w, h);      // same maths as object-fit: cover + object-position
+    function plan() {                                                    // during a fling only the frame it lands on, nothing in between
+      if (!set || !on) return;
+      for (let k = 0, a = fast ? 0 : AHEAD; k <= a && busy.size < 2; k++) { want1(tgt + dir * k); if (k === 1 && busy.size < 2) want1(tgt - dir); }
+    }
+    function best() {
+      if (cache.has(tgt)) return tgt;
+      let b = -1, bd = 1e9; for (const k of cache.keys()) { const q = Math.abs(k - tgt); if (q < bd) { bd = q; b = k; } }
+      return b;
+    }
+    // every read of the layout happens here: on start, on resize, when the page changes height, when the scene comes into view
+    function measure() {
+      const r = root.getBoundingClientRect(); top = r.top + scrollY; span = r.height - innerHeight;
+      if (!set) return;
+      const v = view.getBoundingClientRect(), s0 = stick.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
+      st.vw = v.width; st.vh = v.height; st.vx = v.left - s0.left; st.vy = v.top - s0.top; st.sw = s0.width; st.sh = s0.height;
+      if (!v.width) return;
+      if (lt) { o.size && o.size(st); return; }
+      const w = Math.round(Math.min(v.width * dpr, set.w)), h = Math.round(w * v.height / v.width);   // never more pixels than the frame has
+      if (w !== cw || h !== ch) {
+        canvas.width = cw = w; canvas.height = ch = h; flush(); shown = -1;
+        const s = Math.max(cw / set.w, ch / set.h); dw = Math.round(set.w * s); dh = Math.round(set.h * s);
+        dx = Math.round((cw - dw) * set.ax); dy = Math.round((ch - dh) * set.ay);                    // same maths as object-fit: cover + object-position
+      }
+      o.size && o.size(st);
     }
     function frame() {
-      raf = 0; if (!on) return;
+      raf = 0; if (!on && !passive) return;
       want = progress();
       p = Math.abs(want - p) < .0006 ? want : p + (want - p) * .16;        // a short glide, so wheel steps read as camera movement
-      if (set) {
-        const i = nearest(Math.round((o.map ? o.map(p) : p) * (set.n - 1)));
-        if (i >= 0 && i !== shown) { draw(i); shown = i; }
-      }
-      o.on && o.on(p, st);
+      if (on && lt) { if (set) { liteFrame(); o.on && o.on(p, st); } }
+      else if (on && set) {
+        const t = Math.round((o.map ? o.map(p) : p) * (set.n - 1));
+        fast = Math.abs(t - tgt) > 3; if (t !== tgt) { dir = t > tgt ? 1 : -1; tgt = t; }
+        const i = best();
+        if (i >= 0 && i !== shown) {
+          ctx.drawImage(cache.get(i), dx, dy, dw, dh); shown = i;
+          if (!film) { film = true; root.classList.add("is-film"); }
+        }
+        plan();
+        o.on && o.on(p, st);
+      } else o.still && o.still(p);
       if (p !== want) kick();
     }
-    const kick = () => { if (on && !raf) raf = requestAnimationFrame(frame); };
+    const kick = () => { if ((on || passive) && vis && !raf) raf = requestAnimationFrame(frame); };
     function enable() {
-      const k = pick(), can = !mqReduce.matches && !lowEnd && !broken;
-      on = can && !!ctx && SETS[k].n > 1;
-      root.classList.toggle("is-live", on); root.classList.toggle("is-static", !on && !(can && o.stills && o.stills(true)));
-      if (!on) { root.classList.remove("is-film"); gen++; key = ""; if (!(can && o.stills)) o.off && o.off(); return; }
+      const k = pick(), can = !mqReduce.matches && !lowEnd && !broken && !plain;
+      on = can && (lite || !!ctx) && SETS[k].n > 1; lt = on && lite;
+      root.classList.toggle("is-lite", lt);
+      passive = !on && can && !!(o.stills && o.stills(true));
+      root.classList.toggle("is-live", on); root.classList.toggle("is-static", !on && !passive);
+      if (!on) { root.classList.remove("is-film"); gen++; key = ""; set = null; flush(); unlite(); if (!passive) o.off && o.off(); else { measure(); p = progress(); kick(); } return; }
       o.stills && o.stills(false);
       if (!near) return;                                                   // frames wait until the section is close
-      if (k !== key) load(k);
-      size(); p = progress(); kick();
+      if (k !== key) (lt ? loadLite : load)(k);
+      measure(); p = progress(); kick();
     }
-    if (!near && "IntersectionObserver" in window) {
-      const io = new IntersectionObserver(es => { if (es.some(en => en.isIntersecting)) { near = true; io.disconnect(); enable(); } }, { rootMargin: "150% 0px" });
-      io.observe(root);
+    if ("IntersectionObserver" in window) {
+      if (!near) { const io = new IntersectionObserver(es => { if (es.some(en => en.isIntersecting)) { near = true; io.disconnect(); enable(); } }, { rootMargin: "120% 0px" }); io.observe(root); }
+      // off screen: no frames, no decodes, and after a moment the decoded frames are given back
+      new IntersectionObserver(es => {
+        vis = es[es.length - 1].isIntersecting; clearTimeout(evT);
+        if (vis) { if (on || passive) { measure(); kick(); } } else evT = setTimeout(flush, 2500);
+      }, { rootMargin: "8% 0px" }).observe(root);
     } else near = true;
-    addEventListener("scroll", kick, { passive: true });
-    let rz = 0;
-    addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(enable, 120); if (on && near && set) { size(); kick(); } });
     mqReduce.addEventListener("change", enable);
     enable();
-    return { kick, enable };
+    return { kick, enable, measure: () => { if ((on && near) || passive) { measure(); kick(); } }, pump: () => { if (on && near) pump(); } };
+  }
+  // one light scroll listener for every scene: it only asks for a frame
+  const each = f => { for (const k in scenes) scenes[k] && scenes[k][f](); };
+  addEventListener("scroll", () => each("kick"), { passive: true });
+  let rz = 0, rm = 0;
+  addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => each("enable"), 120); each("measure"); });
+  const remeasure = () => { clearTimeout(rm); rm = setTimeout(() => each("measure"), 160); };
+  if ("ResizeObserver" in window) new ResizeObserver(remeasure).observe(d.body);      // the page changed height (fonts, images, a disclosure)
+  if (d.fonts && d.fonts.ready) d.fonts.ready.then(remeasure);
+  const loaded = () => { pageLoaded = true; remeasure(); setTimeout(() => each("pump"), 900); };
+  if (pageLoaded) loaded(); else addEventListener("load", loaded);
+
+  /* a mouse wheel moves the page in hard steps; here each step becomes a short glide to the same place.
+     Mouse wheels only: trackpads, touch, the keyboard and the scrollbar keep the browser's own scrolling, and any of them
+     takes over at once. Never with reduced motion, zoom (ctrl+wheel) or inside something that scrolls by itself. */
+  if (!plain && mqFine.matches && !mqReduce.matches && !/[?&]nowheel\b/.test(location.search)) {
+    let goal = 0, cur = 0, run = 0, own = -1, lastT = 0;
+    const inner = el => { for (; el && el !== d.body && el.nodeType === 1; el = el.parentElement) { if (/^(TEXTAREA|SELECT|DIALOG|VIDEO)$/.test(el.tagName)) return true; if (el.scrollHeight > el.clientHeight + 1) { const oy = getComputedStyle(el).overflowY; if (oy === "auto" || oy === "scroll") return true; } } return false; };
+    const step = t => {
+      if (Math.abs(scrollY - own) > 2) { run = 0; return; }                // something else moved the page: let it
+      const dt = Math.min(50, t - lastT); lastT = t;
+      cur += (goal - cur) * (1 - Math.exp(-dt / 95));
+      if (Math.abs(goal - cur) < .5) cur = goal;
+      scrollTo({ top: cur, behavior: "instant" }); own = scrollY;
+      run = cur === goal ? 0 : requestAnimationFrame(step);
+    };
+    addEventListener("wheel", e => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      const px = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaMode === 2 ? e.deltaY * innerHeight : e.deltaY;
+      if (e.deltaMode === 0 && (Math.abs(px) < 50 || px % 1)) return;    // a trackpad: already smooth
+      if (d.documentElement.classList.contains("is-lock") || getComputedStyle(d.documentElement).overflowY === "hidden" || getComputedStyle(d.body).overflowY === "hidden" || inner(e.target)) return;
+      e.preventDefault();
+      const max = d.documentElement.scrollHeight - innerHeight;
+      if (!run) { cur = goal = scrollY; own = scrollY; lastT = performance.now(); }
+      goal = clamp(goal + px, 0, max);
+      if (!run) run = requestAnimationFrame(step);
+    }, { passive: false });
   }
 
   /* a slight drift of the picture with the mouse (fine pointers only, never on touch): the scene has depth, the copy stays put */
@@ -158,59 +300,91 @@
   if (drift) d.querySelectorAll(".scn-stick").forEach(stk => {
     const v = stk.querySelector(".scn-view"); let rf = 0, mx = 0, my = 0;
     const put = () => { rf = 0; v.style.setProperty("--mx", mx.toFixed(3)); v.style.setProperty("--my", my.toFixed(3)); };
-    stk.addEventListener("pointermove", e => { if (e.pointerType !== "mouse") return; const r = stk.getBoundingClientRect(); mx = (e.clientX - r.left) / r.width - .5; my = (e.clientY - r.top) / r.height - .5; if (!rf) rf = requestAnimationFrame(put); }, { passive: true });
+    stk.addEventListener("pointermove", e => { if (e.pointerType !== "mouse") return; mx = e.clientX / innerWidth - .5; my = e.clientY / innerHeight - .5; if (!rf) rf = requestAnimationFrame(put); }, { passive: true });
     stk.addEventListener("pointerleave", () => { mx = my = 0; if (!rf) rf = requestAnimationFrame(put); });
   });
 
-  /* the building: captions about the company, then the entrance becomes the frame of a real project photograph */
+  /* the building: captions about the company, then the entrance becomes the frame of a real project photograph.
+     The photograph sits at its final place and size; the hand-over moves it with transform and clip-path only,
+     so nothing is laid out again while the page scrolls. */
   const hero = d.querySelector('[data-scn="hero"]');
   if (hero) {
     const hand = hero.querySelector("[data-hand]"), fig = hero.querySelector("[data-hand-fig]"), cap = hero.querySelector("[data-hand-cap]"), bg = hero.querySelector(".hand-bg");
     const ar = +hand.dataset.ar, FILM_END = .80;                         // the film takes the first 80% of the track
-    let stage = -1, open = -1, still = -1;
-    const off = () => { delete hero.dataset.stage; hand.classList.remove("is-open"); fig.removeAttribute("style"); bg.style.opacity = ""; hand.style.visibility = ""; fig.style.setProperty("--ar", `${ar}`); };
+    let stage = -1, open = -1, still = -1, shownH = -1, bgo = -1, fo = -1;
+    let w0 = 0, h0 = 0, cx0 = 0, cy0 = 0, tw = 0, th = 0, cx1 = 0, cy1 = 0, ready = false;
+    const off = () => { ready = false; delete hero.dataset.stage; hand.classList.remove("is-open"); hero.classList.remove("is-hand"); fig.removeAttribute("style"); cap.style.top = ""; bg.style.opacity = ""; hand.style.visibility = ""; fig.style.setProperty("--ar", `${ar}`); stage = open = still = shownH = bgo = fo = -1; };
     scenes.hero = scrub(hero, {
-      eager: true,
+      eager: true, keys: 8,
       map: p => Math.min(1, p / FILM_END),
       off,
-      on(p, v) {
-        const q = Math.min(1, p / FILM_END), g = ss(p, FILM_END + .01, .95);
-        const s = q < .16 ? 1 : q > .30 && q < .48 ? 2 : q > .52 && q < .72 ? 3 : q > .76 && q < .885 ? 4 : 0;   // each caption waits until the load has left its side of the sky
-        if (s !== stage) { stage = s; hero.dataset.stage = s; }
+      size(v) {
         // where the entrance glazing is on screen (the canvas covers the view like object-fit: cover)
         const R = hero.dataset["rect" + (v.key === "m" ? "M" : "D")].split(",").map(Number), f = v.set;
         const sc = Math.max(v.vw / f.w, v.vh / f.h), ox = (v.vw - f.w * sc) * f.ax, oy = (v.vh - f.h * sc) * f.ay;
-        let x0 = ox + R[0] * f.w * sc, x1 = ox + R[2] * f.w * sc; const y0 = v.vy + oy + R[1] * f.h * sc, y1 = v.vy + oy + R[3] * f.h * sc;
-        if (!rtl && v.key === "d") { const a = v.vw - x1, b = v.vw - x0; x0 = a; x1 = b; }      // the English desktop view is mirrored
-        if (drift) { const cx = v.vw / 2; x0 = cx + (x0 - cx) * DRIFT; x1 = cx + (x1 - cx) * DRIFT; }   // the picture is a touch larger where it follows the mouse
+        let x0 = ox + R[0] * f.w * sc, x1 = ox + R[2] * f.w * sc, y0 = v.vy + oy + R[1] * f.h * sc, y1 = v.vy + oy + R[3] * f.h * sc;
+        if (!rtl && v.key !== "m") { const a = v.vw - x1, b = v.vw - x0; x0 = a; x1 = b; }      // the English desktop view is mirrored
+        if (drift) { const cx = v.vw / 2, cy = v.vy + v.vh / 2; x0 = cx + (x0 - cx) * DRIFT; x1 = cx + (x1 - cx) * DRIFT; y0 = cy + (y0 - cy) * DRIFT; y1 = cy + (y1 - cy) * DRIFT; }   // the picture is a touch larger where it follows the mouse
         x0 += v.vx; x1 += v.vx;
-        const yc = v.vy + v.vh / 2, Y0 = drift ? yc + (y0 - yc) * DRIFT : y0, Y1 = drift ? yc + (y1 - yc) * DRIFT : y1;
         // where the photograph ends up: whole, in its own proportions, above its caption
         const pad = Math.max(16, v.sw * .04), top = (head ? head.offsetHeight : 64) + 14, room = v.sh - top - cap.offsetHeight - 26;
-        const tw = Math.min(v.sw - pad * 2, room * ar), th = tw / ar, tx = (v.sw - tw) / 2, ty = top + Math.max(0, (room - th) / 2);
-        const e2 = ease(g);
-        fig.style.cssText = `left:${lerp(x0, tx, e2).toFixed(1)}px;top:${lerp(Y0, ty, e2).toFixed(1)}px;width:${lerp(x1 - x0, tw, e2).toFixed(1)}px;height:${lerp(Y1 - Y0, th, e2).toFixed(1)}px;opacity:${ss(q, .965, 1).toFixed(3)}`;
+        tw = Math.min(v.sw - pad * 2, room * ar); th = tw / ar; const tx = (v.sw - tw) / 2, ty = top + Math.max(0, (room - th) / 2);
+        w0 = x1 - x0; h0 = y1 - y0; cx0 = (x0 + x1) / 2; cy0 = (y0 + y1) / 2; cx1 = tx + tw / 2; cy1 = ty + th / 2;
+        fig.style.left = tx.toFixed(1) + "px"; fig.style.top = ty.toFixed(1) + "px"; fig.style.width = tw.toFixed(1) + "px"; fig.style.height = th.toFixed(1) + "px";
         cap.style.top = (ty + th + 14).toFixed(1) + "px";
-        bg.style.opacity = ss(g, .1, .75).toFixed(3);
-        hand.style.visibility = q > .96 ? "visible" : "hidden";
+        ready = tw > 0; shownH = -2;
+      },
+      on(p) {
+        const q = Math.min(1, p / FILM_END), g = ss(p, FILM_END + .01, .95);
+        const s = q < .16 ? 1 : q > .30 && q < .48 ? 2 : q > .52 && q < .72 ? 3 : q > .76 && q < .885 ? 4 : 0;   // each caption waits until the load has left its side of the sky
+        if (s !== stage) { stage = s; hero.dataset.stage = s; }
+        const hv = q > .96 ? 1 : 0; if (hv !== shownH) { shownH = hv; hand.style.visibility = hv ? "visible" : "hidden"; fig.style.willChange = hv ? "transform,clip-path" : ""; }
+        if (hv && ready) {
+          const e2 = ease(g), W = lerp(w0, tw, e2), H = lerp(h0, th, e2), k = Math.max(W / tw, H / th);
+          const ix = Math.max(0, (tw - W / k) / 2), iy = Math.max(0, (th - H / k) / 2);
+          fig.style.transform = `translate3d(${(lerp(cx0, cx1, e2) - cx1).toFixed(1)}px,${(lerp(cy0, cy1, e2) - cy1).toFixed(1)}px,0) scale(${k.toFixed(4)})`;
+          fig.style.clipPath = ix + iy > .5 ? `inset(${iy.toFixed(1)}px ${ix.toFixed(1)}px)` : "none";
+          const f1 = +ss(q, .965, 1).toFixed(3); if (f1 !== fo) { fo = f1; fig.style.opacity = f1; }
+        }
+        const b1 = +ss(g, .1, .75).toFixed(3); if (b1 !== bgo) { bgo = b1; bg.style.opacity = b1; }
         const op = g > .8 ? 1 : 0; if (op !== open) { open = op; hand.classList.toggle("is-open", !!op); }
         const hd = q > .88 ? 1 : 0; if (hd !== still) { still = hd; hero.classList.toggle("is-hand", !!hd); }   // the picture stops following the mouse before the hand-over
       }
     });
   }
 
+  /* the building goes up once, as a short silent film that plays by itself and stops on the finished building.
+     It never follows the scroll. No autoplay (low power mode), reduced motion or Save-Data: the finished still stays. */
+  if (hero && plain && !mqReduce.matches && !lowEnd) {
+    const view = hero.querySelector(".scn-view"), first = hero.querySelector(".is-first img"), v = d.createElement("video");
+    const k = innerWidth / innerHeight < 0.9 ? "m" : "d"; let done = false, t = 0;
+    const drop = () => { if (done) return; done = true; clearTimeout(t); hero.classList.remove("will-vid", "is-vid"); v.removeAttribute("src"); v.remove(); };
+    v.muted = true; v.defaultMuted = true; v.playsInline = true; v.setAttribute("muted", ""); v.setAttribute("playsinline", ""); v.preload = "auto";
+    v.className = "scn-vid"; v.tabIndex = -1; v.setAttribute("aria-hidden", "true"); v.disablePictureInPicture = true; v.disableRemotePlayback = true;
+    if (first) v.poster = first.currentSrc || first.src;
+    v.addEventListener("playing", () => { clearTimeout(t); hero.classList.add("is-vid"); }, { once: true });
+    v.addEventListener("error", drop);
+    hero.classList.add("will-vid");
+    const start = () => {
+      if (html.classList.contains("intro-on")) return void setTimeout(start, 250);   // after the logo film, not behind it
+      v.src = new URL(`../assets/film/clip-${k}.mp4`, HERE).href; view.appendChild(v);
+      t = setTimeout(drop, 6000);                                                    // nothing played: the still
+      const pr = v.play(); if (pr && pr.catch) pr.catch(drop);
+    };
+    start();
+  }
+
   /* the table of sectors: the film on wide screens, five stills that follow the scroll on phones */
   const sect = d.querySelector('[data-scn="sect"]');
   if (sect) {
     const n = sect.querySelectorAll("[data-sx]").length;
-    let cur = -1, stillsOn = false;
+    let cur = -1;
     const setStage = p => { const u = p * (n - 1), i = Math.round(u), s = Math.abs(u - i) < .34 ? i + 1 : 0; if (s !== cur) { cur = s; sect.dataset.stage = s; if (s) sect.dataset.at = s; } };
-    const onScroll = () => { if (!stillsOn) return; const r = sect.getBoundingClientRect(), span = r.height - innerHeight; const p = span > 4 ? clamp(-r.top / span, 0, 1) : 0; const i = Math.round(p * (n - 1)) + 1; if (i !== cur) { cur = i; sect.dataset.stage = i; sect.dataset.at = i; } };
-    addEventListener("scroll", onScroll, { passive: true });
     scenes.sect = scrub(sect, {
-      on: p => setStage(p),
-      off() { stillsOn = false; sect.classList.remove("is-stills"); delete sect.dataset.stage; delete sect.dataset.at; cur = -1; },
-      stills(yes) { stillsOn = yes; sect.classList.toggle("is-stills", yes); cur = -1; if (yes) onScroll(); return yes; }
+      keys: n, on: setStage,
+      still(p) { const i = Math.round(p * (n - 1)) + 1; if (i !== cur) { cur = i; sect.dataset.stage = i; sect.dataset.at = i; } },
+      off() { sect.classList.remove("is-stills"); delete sect.dataset.stage; delete sect.dataset.at; cur = -1; },
+      stills(yes) { sect.classList.toggle("is-stills", yes); cur = -1; return yes; }
     });
   }
 
@@ -218,7 +392,7 @@
   const closeScn = d.querySelector('[data-scn="close"]');
   if (closeScn) {
     let o2 = -1;
-    scenes.close = scrub(closeScn, { on(p) { const v = p > .58 ? 1 : 0; if (v !== o2) { o2 = v; closeScn.classList.toggle("is-open", !!v); } }, off() { closeScn.classList.remove("is-open"); } });
+    scenes.close = scrub(closeScn, { keys: 4, on(p) { const v = p > .58 ? 1 : 0; if (v !== o2) { o2 = v; closeScn.classList.toggle("is-open", !!v); } }, off() { closeScn.classList.remove("is-open"); } });
   }
 
   /* one timeline per block: image, title and data come in on one timing when the block arrives */
@@ -233,7 +407,7 @@
      and only where the page's own cursor would be "none" (links, buttons, the scene); text, fields and the player keep
      the system cursor. The element follows the exact pointer position (no lag) and never takes clicks. */
   (function initCursor() {
-    if (!mqFine.matches || matchMedia("(forced-colors: active)").matches) return;
+    if (plain || !mqFine.matches || matchMedia("(forced-colors: active)").matches) return;
     const brandImg = d.querySelector(".brand img"); if (!brandImg) return;
     const el = d.createElement("div"); el.className = "cur"; el.setAttribute("aria-hidden", "true");
     const im = new Image(); im.alt = ""; im.width = 20; im.height = 24;
