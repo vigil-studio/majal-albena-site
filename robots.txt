@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://vigil-studio.github.io/majal-albena-site/sitemap.xml

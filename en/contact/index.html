@@ -6,8 +6,12 @@
 <title>Contact — Majal Al-Bena</title>
 <meta name="description" content="For enquiries and projects, reach us by phone or email.">
 <meta name="theme-color" content="#1b2117">
-<link rel="alternate" hreflang="en" href="/majal-albena-site/en/contact/">
-<link rel="alternate" hreflang="ar" href="/majal-albena-site/ar/contact/">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-N6w5WRTl3kUGHcIXk6+3lc6d3FmdKN7YZbFS+cvG6SQ='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self' mailto:">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<link rel="canonical" href="https://vigil-studio.github.io/majal-albena-site/en/contact/">
+<link rel="alternate" hreflang="en" href="https://vigil-studio.github.io/majal-albena-site/en/contact/">
+<link rel="alternate" hreflang="ar" href="https://vigil-studio.github.io/majal-albena-site/ar/contact/">
+<link rel="alternate" hreflang="x-default" href="https://vigil-studio.github.io/majal-albena-site/ar/contact/">
 <meta property="og:title" content="Contact — Majal Al-Bena">
 <meta property="og:description" content="For enquiries and projects, reach us by phone or email.">
 <meta property="og:type" content="website">
@@ -18,8 +22,8 @@
 <meta property="og:locale" content="en_US">
 <link rel="icon" href="/majal-albena-site/assets/brand/favicon.png" type="image/png">
 <link rel="preload" href="/majal-albena-site/assets/fonts/plex-latin-700.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/majal-albena-site/css/site.css?v=062afc31">
-<script>document.documentElement.className=document.documentElement.className.replace("no-js","js");</script>
+<link rel="stylesheet" href="/majal-albena-site/css/site.css?v=3137173a">
+<script>(function(){var h=document.documentElement,c=h.className.replace("no-js","js");try{var n=navigator,k=n.connection||{};if(!(matchMedia("(prefers-reduced-motion: reduce)").matches||k.saveData||(n.deviceMemory&&n.deviceMemory<2)||/[?&]plain\b/.test(location.search)))c+=" scn-on"}catch(e){}h.className=c;addEventListener("error",function(e){if(e.target&&e.target.tagName==="SCRIPT")h.className="no-js"+h.className.replace(/(^| )(js|scn-on)(?= |$)/g,"")},true)})();</script>
 </head>
 <body class="p-contact">
 <a class="skip" href="#main">Skip to content</a>
@@ -39,7 +43,6 @@
 </header>
 <main id="main">
 <section class="page-hero">
-
 <div class="wrap ph-in">
 <p class="kicker">Contact</p>
 <h1 class="h-hero rv"><span class="ln"><span>Let&#x27;s talk about your project</span></span></h1>
@@ -55,12 +58,13 @@
 <form class="form" action="mailto:info@majalalbena.com" method="post" enctype="text/plain" data-mailform novalidate data-to="info@majalalbena.com" data-req="This field is required.">
 <div class="f"><label for="f-name">Name</label><input id="f-name" name="name" autocomplete="name" required maxlength="120"><p class="err" id="f-name-e" hidden></p></div>
 <div class="f"><label for="f-org">Organisation (optional)</label><input id="f-org" name="organisation" autocomplete="organization" maxlength="160"></div>
-<div class="f"><label for="f-reply">Phone or email for our reply (optional)</label><input id="f-reply" name="reply" maxlength="160" inputmode="email" autocomplete="email"></div>
+<div class="f"><label for="f-reply">Phone or email for our reply (optional)</label><input id="f-reply" name="reply" maxlength="160"></div>
 <div class="f"><label for="f-topic">Subject</label><select id="f-topic" name="subject"><option>A project or tender</option><option>Supply or partnership</option><option>General enquiry</option></select></div>
 <div class="f f-wide"><label for="f-msg">Message</label><textarea id="f-msg" name="message" rows="6" required maxlength="1500"></textarea><p class="err" id="f-msg-e" hidden></p></div>
 <p class="fine f-wide" id="f-help">This site has no sending server: the button opens your email app with a ready message to info@majalalbena.com, and nothing is sent until you send it.</p>
 <div class="f-wide"><button class="btn btn-gold" type="submit" aria-describedby="f-help">Prepare the email<span class="arr" aria-hidden="true"></span></button></div>
-<p class="f-status f-wide" role="status" data-status hidden>Your email app was opened with a ready message. It is not sent until you press Send there. If no app opened, copy the address and write to us directly.</p>
+<div class="f-wide f-after"><p class="f-status" role="status" data-status hidden>Your email app was opened with a ready message. It is not sent until you press Send there. If no app opened, copy the address and write to us directly.</p>
+<button type="button" class="btn btn-line dark" data-copy-msg data-copied="Message copied" hidden>Copy the message</button></div>
 </form>
 </div></section>
 </main><footer class="site-foot">
@@ -68,8 +72,8 @@
 <img class="foot-logo" src="/majal-albena-site/assets/brand/logo-rev.svg" width="276" height="144" alt="Majal Al-Bena Contracting Co." loading="lazy">
 <nav aria-label="Home"><ul class="foot-nav"><li><a href="/majal-albena-site/en/about/">About</a></li><li><a href="/majal-albena-site/en/sectors/">Sectors</a></li><li><a href="/majal-albena-site/en/projects/">Projects</a></li><li><a href="/majal-albena-site/en/contact/">Contact</a></li></ul></nav>
 <div class="foot-contact"><a href="tel:+966114305399" dir="ltr">011 430 5399</a><a href="mailto:info@majalalbena.com">info@majalalbena.com</a></div>
-<p class="foot-copy">© <span class="num">2026</span> Majal Al-Bena Contracting Co.. All rights reserved.</p>
+<p class="foot-copy">© <span class="num">2026</span> Majal Al-Bena Contracting Co. All rights reserved.</p>
 </div>
 </footer>
-<script src="/majal-albena-site/js/site.js?v=e0a72d44" defer></script>
+<script src="/majal-albena-site/js/site.js?v=65c66d84" defer></script>
 </body></html>

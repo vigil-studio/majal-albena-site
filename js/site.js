@@ -10,6 +10,8 @@
   const rtl = html.dir === "rtl";
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   const lerp = (a, b, t) => a + (b - a) * t;
+  const onMQ = (mq, f) => { if (mq.addEventListener) mq.addEventListener("change", f); else if (mq.addListener) mq.addListener(f); };
+  const jump = (top, by) => { try { (by ? scrollBy : scrollTo)({ top, behavior: "instant" }); } catch (e) { (by ? scrollBy : scrollTo)(0, top); } };
   const ease = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   const HERE = new URL(".", (d.currentScript && d.currentScript.src) || location.href);
   html.classList.add("fx"); // effects may hide text only once this file runs (no JS: everything visible)
@@ -38,15 +40,17 @@
   if (panel && openBtn) {
     openBtn.addEventListener("click", openMenu);
     closeBtn.addEventListener("click", () => closeMenu());
-    panel.addEventListener("keydown", e => {
+    d.addEventListener("keydown", e => {                                   // on the document: a click on an empty part of the panel takes the focus out of it
+      if (panel.hidden) return;
       if (e.key === "Escape") { e.preventDefault(); closeMenu(); }
       if (e.key === "Tab") {
         const f = focusables(panel), first = f[0], last = f[f.length - 1];
-        if (e.shiftKey && d.activeElement === first) { e.preventDefault(); last.focus(); }
+        if (!panel.contains(d.activeElement)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+        else if (e.shiftKey && d.activeElement === first) { e.preventDefault(); last.focus(); }
         else if (!e.shiftKey && d.activeElement === last) { e.preventDefault(); first.focus(); }
       }
     });
-    matchMedia("(min-width: 1101px)").addEventListener("change", m => { if (m.matches && !panel.hidden) closeMenu(false); });
+    onMQ(matchMedia("(min-width: 1101px)"), m => { if (m.matches && !panel.hidden) closeMenu(false); });
   }
 
   /* ---------------------------------------------------------- line reveals */
@@ -69,19 +73,18 @@
   const coarse = !mqFine.matches;                                          // phones and tablets
   const weak = (navigator.deviceMemory && navigator.deviceMemory <= 4) || (navigator.hardwareConcurrency || 8) <= 2;
   const BMP = typeof createImageBitmap === "function";
-  /* Phones, tablets and weak machines get no frame sequence at all: a handful of stills from the same films, cross-faded
-     by the compositor as the page scrolls. Nothing is fetched in bulk, decoded in script or drawn on a canvas there.
-     (?film / ?lite force one or the other, for testing.) */
-  /* The page scrolls like any page: no scene is tied to the scroll. The films above stay in the code for ?film only. */
+  /* The light version: a handful of stills from the same films, cross-faded by the compositor as the page scrolls.
+     Nothing is fetched in bulk, decoded in script or drawn on a canvas there. Weak machines start with it, and the
+     smoothness guard below moves any device to it when the film stutters. (?film / ?lite force one or the other.) */
   const plain = /[?&]plain\b/.test(location.search);                    // ?plain: no scene follows the scroll (the calm version)
   const forceFilm = /[?&]film\b/.test(location.search);
   let tooSlow = false; try { tooSlow = Date.now() - (+localStorage.getItem("majal-lite") || 0) < 7 * 864e5; /* remembered for a week, then the film gets another chance */ } catch (e) { /* private mode */ }
   let lite = forceFilm ? false : (/[?&]lite\b/.test(location.search) || weak || tooSlow);
   /* The smoothness guard: while a film is being scrubbed, the gaps between frames are watched. A device that keeps
-     missing frames is moved to the light version at once, and remembers it, so no visitor is left with a stutter. */
-  /* what a visitor would feel, counted while a scene moves: pauses between frames, and how long the picture stayed
-     behind the scroll. Read by the guard below, by ?perf (a small read-out on the page) and by tools/jank.js. */
-  const perf = window.__mp = { mode: "", set: "", frames: 0, gap50: 0, gap100: 0, gapMax: 0, late: 0, lateMax: 0, lateSum: 0, dec: 0, decSum: 0, decMax: 0, drawMax: 0, switched: 0 };
+     missing frames is moved to the light version at once, and remembers it, so no visitor is left with a stutter.
+     What a visitor would feel, counted while a scene moves: pauses between frames, and how long the picture stayed
+     behind the scroll. Read by the guard below, by ?perf (a small read-out on the page) and by the tools. */
+  const perf = window.__mp = { dbg: {}, mode: "", set: "", frames: 0, gap50: 0, gap100: 0, gapMax: 0, late: 0, lateMax: 0, lateSum: 0, dec: 0, decSum: 0, decMax: 0, drawMax: 0, switched: 0 };
   const guard = { n: 0, slow: 0, bad: 0, late: 0, t0: 0 };
   function toLite() { if (lite || forceFilm) return; lite = true; perf.switched = 1; try { localStorage.setItem("majal-lite", String(Date.now())); } catch (e) { /* fine */ } each("relite"); }
   function watch(dt, lateMs) {
@@ -108,7 +111,7 @@
     let ctx = null; try { ctx = canvas.getContext("2d", { alpha: false }); } catch (e) { /* static */ }
     let on = false, passive = false, broken = false, near = !!o.eager, vis = true, raf = 0, p = 0, want = 0, shown = -1, tgt = 0, dir = 1, key = "", set = null, gen = 0, fast = false;
     let cw = 0, ch = 0, dw = 0, dh = 0, dx = 0, dy = 0, top = 0, span = 0, film = false, evT = 0;
-    let blobs = [], fst = [], order = [], pri = 0, next = 0, live = 0, bad = 0, fetchOne = null;
+    let blobs = [], fst = [], order = [], pri = 0, next = 0, live = 0, bad = 0, lastRc = -1, fetchOne = null;
     const cache = new Map(), busy = new Set();
     let lt = false, lyrs = null, imgs = [], act = -2;
     const st = { key: "", set: null, vw: 0, vh: 0, vx: 0, vy: 0, sw: 0, sh: 0 };
@@ -120,7 +123,7 @@
     const flush = () => { cache.forEach(free); cache.clear(); };
     function load(k) {
       flush(); key = st.key = k; set = st.set = SETS[k]; root.dataset.set = k; perf.set = k; perf.mode = "film";
-      const n = set.n, g = ++gen; blobs = new Array(n); fst = new Array(n).fill(0); shown = -1; film = false; next = live = bad = 0;
+      const n = set.n, g = ++gen; blobs = new Array(n); fst = new Array(n).fill(0); shown = -1; film = false; next = live = bad = 0; lastRc = -1;
       root.classList.remove("is-film");
       // where the visitor is, both ends and every 8th frame first; then every 4th, 2nd, and the rest
       order = []; const here = Math.round((o.map ? o.map(progress()) : progress()) * (n - 1));
@@ -133,10 +136,10 @@
       const get = (i, again) => {
         fst[i] = 1; live++;
         fetch(url(k, i) + (again ? "?r=1" : "")).then(r => { if (!r.ok) throw 0; return r.blob(); }).then(b => {
-          live--; if (g !== gen) return;
-          blobs[i] = b; fst[i] = 2; if (shown < 0 || Math.abs(i - tgt) <= AHEAD) kick(); pump();
+          if (g !== gen) return; live--;
+          blobs[i] = b; fst[i] = 2; if (shown < 0 || fst[tgt] !== 2 || Math.abs(i - tgt) <= AHEAD) kick(); pump();   // a slot came free: the frame the visitor waits for is asked for first
         }, () => {
-          live--; if (g !== gen) return;
+          if (g !== gen) return; live--;
           if (!again) return void setTimeout(() => { if (g === gen) get(i, true); }, 700);   // one retry: a busy server may drop a burst
           fst[i] = 3; if (++bad > Math.max(8, n * .06)) return fail(); pump();
         });
@@ -163,7 +166,11 @@
     function get1(j) {
       const im = imgs[j]; if (!im || im._s) return;
       const l = lyrs, ok = () => { if (l !== lyrs) return; im._s = 2; kick(); };
-      im._s = 1; im.onload = () => (im.decode ? im.decode().then(ok, ok) : ok()); im.onerror = () => { im._s = 3; };
+      im._s = 1; im.onload = () => (im.decode ? im.decode().then(ok, ok) : ok()); im.onerror = () => {
+        if (l !== lyrs) return;
+        if (!im._r) { im._r = 1; setTimeout(() => { if (l === lyrs) im.src = url(key, im._f) + "?r=1"; }, 700); return; }   // one retry, as for the film
+        im._s = 3; if (imgs.every(x => x._s === 3)) fail();               // none arrived: the static version, with its own pictures
+      };
       im.src = url(key, im._f);
     }
     function liteFrame() {
@@ -179,7 +186,17 @@
       while (live < NET && next < order.length && (next < pri || pageLoaded || !o.eager)) { const i = order[next++]; if (!fst[i]) fetchOne(i); }
     }
     // too many frames missing: the film would stutter, so the section becomes its still instead
-    function fail() { gen++; on = false; broken = true; flush(); root.classList.remove("is-live", "is-film"); root.classList.add("is-static"); o.off && o.off(); }
+    function fail() { gen++; on = false; broken = true; flush(); keepPlace(() => { root.classList.remove("is-live", "is-film", "is-lite"); root.classList.add("is-static"); unlite(); o.off && o.off(); }); each("measure"); }
+    // when a scene changes height (it became a still, or came back): whoever is below it stays where they were,
+    // and whoever is inside it is left at its top, looking at its picture
+    function keepPlace(change) {
+      const r0 = root.getBoundingClientRect(), nx = root.nextElementSibling, n0 = nx ? nx.getBoundingClientRect().top : 0;
+      change();
+      const r1 = root.getBoundingClientRect(); if (Math.abs(r1.height - r0.height) < 2 || r0.top >= 0) return;
+      if (r0.bottom <= 0) { const dy = nx ? nx.getBoundingClientRect().top - n0 : 0; if (Math.abs(dy) > 1) jump(dy, true); }
+      else if (Math.abs(r1.top) > 1) jump(r1.top, true);
+    }
+    let inited = false;
     const make = b => {
       if (BMP) return createImageBitmap(b);                                // decoded off the main thread, at the frame's own size (measured:
                                                                            // asking for a resize here moves the work back onto the main thread)
@@ -191,10 +208,10 @@
       });
     };
     function decode(i) {
-      const g = gen, c = cw, t0 = performance.now(); busy.add(i);
+      const g = gen, t0 = performance.now(); busy.add(i);
       make(blobs[i]).then(bm => {
         busy.delete(i); const dd = performance.now() - t0; perf.dec++; perf.decSum += dd; if (dd > perf.decMax) perf.decMax = Math.round(dd);
-        if (g !== gen || c !== cw || !on || !vis) return free(bm);
+        if (g !== gen || !on || !vis) return free(bm);
         cache.set(i, bm);
         while (cache.size > CAP) { let far = -1, fd2 = -1; for (const k of cache.keys()) { const q = Math.abs(k - tgt); if (q > fd2) { fd2 = q; far = k; } } free(cache.get(far)); cache.delete(far); }
         if (shown < 0 || Math.abs(i - tgt) < Math.abs(shown - tgt)) kick(); else plan();
@@ -203,10 +220,21 @@
     // the frame wanted now, then a few ahead in the direction of travel and one behind; two decodes at a time
     function want1(i) {
       if (i < 0 || i >= set.n || cache.has(i) || busy.has(i)) return;
-      if (fst[i] === 2) decode(i); else if (!fst[i] && i === tgt && live <= NET) fetchOne(i);
+      if (fst[i] === 2) decode(i); else if (!fst[i] && i === tgt && live < NET + 2) fetchOne(i);
+    }
+    function recentre(t) {
+      if (next >= order.length) return;
+      const lv = i => (Math.abs(i - t) <= 6 ? -1 : i % 8 === 0 ? 0 : i % 4 === 0 ? 1 : i % 2 === 0 ? 2 : 3);   // around the new place first, then coarse to fine as before
+      const rest = order.slice(next).sort((a, b) => (lv(a) - lv(b)) || (Math.abs(a - t) - Math.abs(b - t)));
+      order.length = next; for (const i of rest) order.push(i);
+      pri = Math.max(pri, next + 13);
     }
     function plan() {                                                    // during a fling only the frame it lands on, nothing in between
       if (!set || !on) return;
+      if (fst[tgt] !== 2 && busy.size < DEC) {                           // not downloaded yet: the nearest one that is, if it is closer than the picture on screen
+        want1(tgt); const lim = shown < 0 ? set.n : Math.abs(shown - tgt);
+        for (let q = 1; q < lim; q++) { const j = fst[tgt - q] === 2 ? tgt - q : fst[tgt + q] === 2 ? tgt + q : -1; if (j >= 0) { want1(j); break; } }
+      }
       for (let k = 0, a = fast ? 0 : AHEAD; k <= a && busy.size < DEC; k++) { want1(tgt + dir * k); if (k === 1 && busy.size < DEC) want1(tgt - dir); }
     }
     function best() {
@@ -224,9 +252,10 @@
       if (lt) { o.size && o.size(st); return; }
       const w = Math.round(Math.min(v.width * dpr, set.w)), h = Math.round(w * v.height / v.width);   // never more pixels than the frame has
       if (w !== cw || h !== ch) {
-        canvas.width = cw = w; canvas.height = ch = h; flush(); shown = -1;
+        canvas.width = cw = w; canvas.height = ch = h; shown = -1;           // the decoded frames keep their own size and stay
         const s = Math.max(cw / set.w, ch / set.h); dw = Math.round(set.w * s); dh = Math.round(set.h * s);
         dx = Math.round((cw - dw) * set.ax); dy = Math.round((ch - dh) * set.ay);                    // same maths as object-fit: cover + object-position
+        const i = film ? best() : -1; if (i >= 0) { ctx.drawImage(cache.get(i), dx, dy, dw, dh); shown = i; }   // a resized canvas is blank: fill it at once
       }
       o.size && o.size(st);
     }
@@ -243,7 +272,10 @@
       if (on && lt) { if (set) { liteFrame(); o.on && o.on(p, st); } }
       else if (on && set) {
         const t = Math.round((o.map ? o.map(p) : p) * (set.n - 1));
-        fast = Math.abs(t - tgt) > 3; if (t !== tgt) { dir = t > tgt ? 1 : -1; tgt = t; }
+        fast = Math.abs(t - tgt) > 3;
+        const w = Math.round((o.map ? o.map(want) : want) * (set.n - 1));  // where the glide will end, not where it is passing
+        if (w !== lastRc && Math.abs(w - tgt) > 8 && blobs[w] === undefined) { lastRc = w; recentre(w); }
+        if (t !== tgt) { dir = t > tgt ? 1 : -1; tgt = t; }
         const i = best();
         if (i >= 0 && i !== shown) {
           const t0 = performance.now(); ctx.drawImage(cache.get(i), dx, dy, dw, dh); shown = i;
@@ -262,12 +294,16 @@
     function enable() {
       const k = pick(), can = !mqReduce.matches && !lowEnd && !broken && !plain;
       on = can && (lite || !!ctx) && SETS[k].n > 1; lt = on && lite;
-      root.classList.toggle("is-lite", lt);
-      passive = !on && can && !!(o.stills && o.stills(true));
-      root.classList.toggle("is-live", on); root.classList.toggle("is-static", !on && !passive);
-      if (!on) { root.classList.remove("is-film"); gen++; key = ""; set = null; flush(); unlite(); if (!passive) o.off && o.off(); else { measure(); p = progress(); kick(); } return; }
-      o.stills && o.stills(false);
+      const apply = () => {
+        root.classList.toggle("is-lite", lt);
+        passive = !on && can && !!(o.stills && o.stills(true));
+        root.classList.toggle("is-live", on); root.classList.toggle("is-static", !on && !passive);
+        if (on) o.stills && o.stills(false); else { root.classList.remove("is-film"); unlite(); if (!passive) o.off && o.off(); }
+      };
+      if (inited) keepPlace(apply); else { inited = true; apply(); }
+      if (!on) { gen++; key = ""; set = null; flush(); if (passive) { measure(); p = progress(); kick(); } return; }
       if (!near) return;                                                   // frames wait until the section is close
+      measure();                                                           // where the visitor is, before choosing which frames come first
       if (k !== key) (lt ? loadLite : load)(k);
       measure(); p = progress(); kick();
     }
@@ -279,9 +315,9 @@
         if (vis) { if (on || passive) { measure(); kick(); } } else evT = setTimeout(flush, 2500);
       }, { rootMargin: "8% 0px" }).observe(root);
     } else near = true;
-    mqReduce.addEventListener("change", enable);
+    onMQ(mqReduce, enable);
     enable();
-    root._dbg = () => ({ shown, tgt, fst: fst[tgt], cached: [...cache.keys()].join(","), busy: [...busy].join(","), next, of: order.length, live, vis, on, lt, raf: !!raf });
+    perf.dbg[root.dataset.scn] = () => ({ shown, tgt, fst: fst[tgt], cached: [...cache.keys()].join(","), busy: [...busy].join(","), next, of: order.length, live, vis, on, lt, raf: !!raf });
     return { kick, enable, relite: () => { if (on && !lt) { gen++; key = ""; shown = -1; enable(); } }, measure: () => { if ((on && near) || passive) { measure(); kick(); } }, pump: () => { if (on && near) pump(); } };
   }
   // one light scroll listener for every scene: it only asks for a frame
@@ -433,7 +469,7 @@
   const closeScn = d.querySelector('[data-scn="close"]');
   if (closeScn) {
     let o2 = -1;
-    scenes.close = scrub(closeScn, { keys: 4, on(p) { const v = p > .58 ? 1 : 0; if (v !== o2) { o2 = v; closeScn.classList.toggle("is-open", !!v); } }, off() { closeScn.classList.remove("is-open"); } });
+    scenes.close = scrub(closeScn, { keys: 4, on(p) { const v = p > .58 ? 1 : 0; if (v !== o2) { o2 = v; closeScn.classList.toggle("is-open", !!v); } }, off() { o2 = -1; closeScn.classList.remove("is-open"); } });
   }
 
   /* one timeline per block: image, title and data come in on one timing when the block arrives */
@@ -473,7 +509,7 @@
     html.addEventListener("mouseleave", off);
     addEventListener("blur", off);
     d.addEventListener("scroll", () => { last = null; }, { passive: true });
-    mqFine.addEventListener("change", m => { if (!m.matches) { live = false; html.classList.remove("has-cur"); off(); } });
+    onMQ(mqFine, m => { if (!m.matches) { live = false; html.classList.remove("has-cur"); off(); } });
   })();
 
   /* ---------------------------------------------------------- film player: loads only on request */
@@ -507,13 +543,15 @@
   function runIntro() {
     const v = intro.querySelector("[data-intro-v]"), skip = intro.querySelector("[data-intro-skip]");
     const k = innerWidth / innerHeight < 0.8 ? "M" : "D";
-    const still = mqReduce.matches;
+    // the panel has been up since the page was parsed; on a slow connection this file arrives seconds later
+    const waited = Date.now() - (window.__it || Date.now()); window.__ir = 1;
+    const still = mqReduce.matches || waited > 2500;                     // already kept waiting: no film, straight in
     let handing = false, ended = false;
     try { sessionStorage.setItem("mb-intro-v6", "1"); } catch (e) { /* private mode: it may repeat, still capped */ }
     v.poster = intro.dataset["poster" + k];
-    const tCap = setTimeout(end, 6600);              // hard cap, whatever happens
+    const tCap = setTimeout(end, Math.max(1200, 6600 - waited));   // hard cap from the moment the panel appeared, whatever happens
     let tStall = 0;
-    if (still) setTimeout(() => handoff(true), 900); // reduced motion: the final frame as a still, then straight in
+    if (still) setTimeout(() => handoff(true), mqReduce.matches ? 900 : 250); // reduced motion: the final frame as a still, then straight in
     else {
       v.src = intro.dataset["src" + k];
       v.addEventListener("ended", () => setTimeout(handoff, 260));       // a breath on the finished logo
@@ -570,32 +608,47 @@
   const form = d.querySelector("[data-mailform]");
   if (form) {
     const status = form.querySelector("[data-status]");
+    form.addEventListener("input", e => {                                  // a message under a field goes as soon as the field is filled
+      const f = e.target; if (f.getAttribute("aria-invalid") !== "true" || !f.value.trim()) return;
+      const err = d.getElementById(f.id + "-e"); f.setAttribute("aria-invalid", "false"); f.removeAttribute("aria-describedby"); if (err) { err.hidden = true; err.textContent = ""; }
+    });
+    const compose = () => {                                                // always from what is in the form now
+      const v = n => (form.elements[n] && form.elements[n].value || "").trim();
+      const labels = [...form.querySelectorAll("label")].reduce((m, l) => (m[l.htmlFor] = l.textContent.replace(/\s*\(.*\)$/, ""), m), {});
+      const lines = [[labels["f-name"], v("name")], [labels["f-org"], v("organisation")], [labels["f-reply"], v("reply")]].filter(x => x[1]).map(x => `${x[0]}: ${x[1]}`);
+      return { subject: v("subject") + " — " + v("name"), body: `${v("message")}\n\n${lines.join("\n")}` };
+    };
+    const copyMsg = form.querySelector("[data-copy-msg]");
+    if (copyMsg) copier(copyMsg, () => { const m = compose(); return `${form.dataset.to}\n${m.subject}\n\n${m.body}`; });
     form.addEventListener("submit", e => {
       e.preventDefault();
       let ok = true, firstBad = null;
       form.querySelectorAll("[required]").forEach(f => {
         const bad = !f.value.trim(); const err = d.getElementById(f.id + "-e");
         f.setAttribute("aria-invalid", bad ? "true" : "false");
-        if (err) { err.hidden = !bad; err.textContent = bad ? form.dataset.req : ""; if (bad) f.setAttribute("aria-describedby", err.id); }
+        if (err) { err.hidden = !bad; err.textContent = bad ? form.dataset.req : ""; if (bad) f.setAttribute("aria-describedby", err.id); else f.removeAttribute("aria-describedby"); }
         if (bad) { ok = false; firstBad = firstBad || f; }
       });
       if (!ok) { firstBad.focus(); return; }
-      const v = n => (form.elements[n] && form.elements[n].value || "").trim();
-      const labels = [...form.querySelectorAll("label")].reduce((m, l) => (m[l.htmlFor] = l.textContent.replace(/\s*\(.*\)$/, ""), m), {});
-      const lines = [[labels["f-name"], v("name")], [labels["f-org"], v("organisation")], [labels["f-reply"], v("reply")]].filter(x => x[1]).map(x => `${x[0]}: ${x[1]}`);
-      const body = `${v("message")}\n\n${lines.join("\n")}`;
-      const href = `mailto:${form.dataset.to}?subject=${encodeURIComponent(v("subject") + " — " + v("name"))}&body=${encodeURIComponent(body)}`;
+      const { subject, body } = compose();
+      const href = `mailto:${form.dataset.to}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
       status.hidden = false;
+      // some mail apps cut or refuse a very long mailto address, so the same message can also be copied whole
+      if (copyMsg) copyMsg.hidden = false;
       location.href = href;
     });
   }
+  function copier(btn, text) {
+    const label = btn.textContent; let t = 0;
+    btn.addEventListener("click", async () => {
+      const v = text();
+      try { await navigator.clipboard.writeText(v); btn.textContent = btn.dataset.copied; clearTimeout(t); t = setTimeout(() => { btn.textContent = label; }, 2200); }
+      catch (e) { prompt("", v); }                                         // no clipboard access: the text is shown to copy by hand
+    });
+  }
   const copyBtn = d.querySelector("[data-copy]");
-  if (copyBtn) copyBtn.addEventListener("click", async () => {
-    const t = copyBtn.dataset.copy, label = copyBtn.textContent;
-    try { await navigator.clipboard.writeText(t); copyBtn.textContent = copyBtn.dataset.copied; setTimeout(() => copyBtn.textContent = label, 2200); }
-    catch (e) { prompt("", t); }
-  });
+  if (copyBtn) copier(copyBtn, () => copyBtn.dataset.copy);
 
   /* ---------------------------------------------------------- bfcache */
-  addEventListener("pageshow", e => { if (e.persisted) { headState(); Object.values(scenes).forEach(c => c.kick()); } });
+  addEventListener("pageshow", e => { if (e.persisted) { if (panel && !panel.hidden) closeMenu(false); headState(); each("measure"); } });
 })();
